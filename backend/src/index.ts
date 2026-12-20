@@ -31,6 +31,29 @@ app.use("/health", healthRouter);
 const leagueTeamsCache = new Map<string, { teams: ITeam[]; expiresAt: number }>();
 const LEAGUE_TEAMS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
+const leagueSeasonCache = new Map<string, { year: number; expiresAt: number }>();
+const LEAGUE_SEASON_CACHE_TTL_MS = 60 * 60 * 1000;
+
+async function getLeagueSeasonYear(leagueSlug: string): Promise<number> {
+    const cached = leagueSeasonCache.get(leagueSlug);
+    if (cached && cached.expiresAt > Date.now()) return cached.year;
+
+    // ESPN's season identifier follows the league, not the UTC calendar year.
+    const response = await fetch(
+        `https://sports.core.api.espn.com/v2/sports/soccer/leagues/${encodeURIComponent(leagueSlug)}`,
+        { signal: AbortSignal.timeout(10000) }
+    );
+    if (!response.ok) throw new Error("ESPN league season lookup failed");
+    const data: { season?: { year?: unknown } } | null = await response.json();
+    const year = data?.season?.year;
+    if (typeof year !== "number" || !Number.isInteger(year) || year < 1900 || year > 9999) {
+        throw new Error("Invalid ESPN league season");
+    }
+
+    leagueSeasonCache.set(leagueSlug, { year, expiresAt: Date.now() + LEAGUE_SEASON_CACHE_TTL_MS });
+    return year;
+}
+
 async function getLeagueTeams(leagueSlug: string): Promise<ITeam[]> {
     const cached = leagueTeamsCache.get(leagueSlug);
     if (cached && cached.expiresAt > Date.now()) return cached.teams;
@@ -187,6 +210,7 @@ app.get("/api/teams/:teamId", async (req, res) => {
         const previousMatches: ITeamFixture[] = [];
         const upcomingFixtures: ITeamFixture[] = [];
         if (leagueSlug) {
+            const season = await getLeagueSeasonYear(leagueSlug);
             const teamsById = new Map<string, ITeamSimple>();
             for (const item of leagueTeamOptions) {
                 teamsById.set(item.id, {
@@ -198,7 +222,7 @@ app.get("/api/teams/:teamId", async (req, res) => {
             }
 
             const scheduleResponse = await fetch(
-                `https://site.api.espn.com/apis/site/v2/sports/soccer/${encodeURIComponent(leagueSlug)}/teams/${encodeURIComponent(team.id)}/schedule?season=${new Date().getUTCFullYear()}&seasontype=1`,
+                `https://site.api.espn.com/apis/site/v2/sports/soccer/${encodeURIComponent(leagueSlug)}/teams/${encodeURIComponent(team.id)}/schedule?season=${season}&seasontype=1`,
                 { signal: AbortSignal.timeout(10000) }
             );
             if (!scheduleResponse.ok) throw new Error("ESPN team schedule failed");
@@ -225,7 +249,6 @@ app.get("/api/teams/:teamId", async (req, res) => {
                 }
             }
 
-            const season = new Date().getUTCFullYear();
             const eventsUrl = `http://sports.core.api.espn.com/v2/sports/soccer/leagues/${encodeURIComponent(leagueSlug)}/seasons/${season}/teams/${encodeURIComponent(team.id)}/events?lang=en&region=us&limit=100`;
             const eventRefsResponse = await fetch(eventsUrl, { signal: AbortSignal.timeout(10000) });
             if (!eventRefsResponse.ok) throw new Error("ESPN league events failed");
